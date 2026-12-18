@@ -68,6 +68,7 @@ const CROWDFUNDING_TOKEN_KEY: &str = "crowdfunding_token";
 // the grace period (REFUND_GRACE_PERIOD_LEDGERS) has elapsed.
 const POOL_DEADLINE_PREFIX: &str = "pool_deadline";
 const REFUND_GRACE_PERIOD_LEDGERS: u32 = 17_280; // ~24 hours at 5s/ledger
+const MAX_PAGE_SIZE: u32 = 100;
 
 // ─── TTL Strategy (Issue #1656) ──────────────────────────────────────────
 //
@@ -379,6 +380,24 @@ pub struct Pool {
     /// Ledger timestamp of the most recent contribution to this pool.
     /// Zero until the pool receives its first donation.
     pub last_donation_at: u64,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PoolSummary {
+    pub id: u32,
+    pub sponsor: Address,
+    pub goal: i128,
+    pub collected: i128,
+    pub claimed: i128,
+    pub state: PoolState,
+    pub deadlines: (u64, u32),
+    pub token: Option<Address>,
+    pub school: Option<Address>,
+    pub donor_count: u32,
+    pub application_count: u32,
+    pub title: String,
+    pub description: String,
 }
 
 /// Milestone for streaming disbursements
@@ -777,6 +796,8 @@ impl Contract {
         extend_persistent_ttl(&env, &signers_key);
     }
 
+    /// Deprecated: use the dedicated pool summary APIs instead.
+    ///
     /// Return the multi-signature threshold and signer list saved for a pool.
     pub fn get_pool_signers(env: Env, pool_id: u32) -> (u32, Vec<Address>) {
         require_pool_exists(&env, pool_id);
@@ -983,6 +1004,8 @@ impl Contract {
         extend_persistent_ttl(&env, &contrib_key);
     }
 
+    /// Deprecated: use [`Contract::get_pool_summary`] instead.
+    ///
     /// Get pool information as a tuple (id, creator, goal, collected, is_closed).
     pub fn get_pool(env: Env, pool_id: u32) -> (u32, Address, i128, i128, bool, u64) {
         let pool: Pool = env
@@ -1002,6 +1025,119 @@ impl Contract {
         )
     }
 
+    pub fn get_pool_summary(env: Env, pool_id: u32) -> PoolSummary {
+        require_pool_exists(&env, pool_id);
+        let pool: Pool = env
+            .storage()
+            .persistent()
+            .get::<_, Pool>(&pool_id)
+            .unwrap();
+        extend_persistent_ttl(&env, &pool_id);
+
+        let token_key = (Symbol::new(&env, POOL_TOKEN_PREFIX), pool_id);
+        let school_key = (Symbol::new(&env, POOL_SCHOOL_PREFIX), pool_id);
+        let donor_count_key = (pool_id, "d_count");
+        let application_count_key =
+            (Symbol::new(&env, APPLICATION_COUNT_PREFIX), pool_id);
+        let metadata_key = (Symbol::new(&env, POOL_METADATA_PREFIX), pool_id);
+
+        let (title, description) = env
+            .storage()
+            .persistent()
+            .get::<_, (String, String)>(&metadata_key)
+            .unwrap_or_else(|| {
+                (
+                    String::from_str(&env, ""),
+                    String::from_str(&env, ""),
+                )
+            });
+
+        PoolSummary {
+            id: pool_id,
+            sponsor: pool.sponsor,
+            goal: pool.goal,
+            collected: pool.collected,
+            claimed: pool_claimed(&env, pool_id),
+            state: pool.state,
+            deadlines: (pool.application_deadline, Self::get_pool_deadline(env.clone(), pool_id)),
+            token: env.storage().persistent().get(&token_key),
+            school: env.storage().persistent().get(&school_key),
+            donor_count: env
+                .storage()
+                .persistent()
+                .get(&donor_count_key)
+                .unwrap_or(0),
+            application_count: env
+                .storage()
+                .persistent()
+                .get(&application_count_key)
+                .unwrap_or(0),
+            title,
+            description,
+        }
+    }
+
+    /// Get pool summaries in pool ID order.
+    pub fn get_pool_summaries(env: Env, offset: u32, limit: u32) -> Vec<PoolSummary> {
+        let count = Self::get_pool_count(env.clone());
+        let capped_limit = limit.min(MAX_PAGE_SIZE);
+        let mut summaries = Vec::new(&env);
+        let mut skipped = 0u32;
+        let mut id = 1u32;
+        while id <= count && summaries.len() < capped_limit {
+            if env.storage().persistent().has(&id) {
+                if skipped < offset {
+                    skipped += 1;
+                } else {
+                    summaries.push_back(Self::get_pool_summary(env.clone(), id));
+                }
+            }
+            id = id.saturating_add(1);
+        }
+        summaries
+    }
+
+    /// Get a page of full applications for a pool.
+    pub fn get_applications(env: Env, pool_id: u32, offset: u32, limit: u32) -> Vec<Application> {
+        require_pool_exists(&env, pool_id);
+        let capped_limit = limit.min(MAX_PAGE_SIZE);
+        let count_key = (Symbol::new(&env, APPLICATION_COUNT_PREFIX), pool_id);
+        let count: u32 = env
+            .storage()
+            .persistent()
+            .get(&count_key)
+            .unwrap_or(0);
+        let mut applications = Vec::new(&env);
+        let mut seen = 0u32;
+        let mut index = 1u32;
+        while index <= count && applications.len() < capped_limit {
+            let app_key = (Symbol::new(&env, APPLICATION_PREFIX), pool_id, index);
+            if env.storage().persistent().has(&app_key) {
+                if seen < offset {
+                    seen += 1;
+                } else if let Some((_, student, _)) =
+                    env.storage()
+                        .persistent()
+                        .get::<_, (u32, Address, String)>(&app_key)
+                {
+                    let application_key =
+                        (Symbol::new(&env, CLAIMED_AMOUNT_PREFIX), pool_id, student);
+                    if let Some(application) = env
+                        .storage()
+                        .persistent()
+                        .get::<_, Application>(&application_key)
+                    {
+                        applications.push_back(application);
+                    }
+                }
+            }
+            index = index.saturating_add(1);
+        }
+        applications
+    }
+
+    /// Deprecated: use [`Contract::get_pool_summary`] instead.
+    ///
     /// Get pool metadata as a tuple (title, description).
     /// Returns empty strings if the pool exists but has no metadata.
     ///
@@ -1016,6 +1152,8 @@ impl Contract {
             .unwrap_or_else(|| (String::from_str(&env, ""), String::from_str(&env, "")))
     }
 
+    /// Deprecated: use [`Contract::get_pool_summary`] instead.
+    ///
     /// Get saved description, URL, and image hash metadata.
     /// Returns empty strings if the pool exists but has no saved metadata.
     ///
@@ -1745,6 +1883,8 @@ impl Contract {
         application
     }
 
+    /// Deprecated: use [`Contract::get_applications`] instead.
+    ///
     /// Returns the stored application tuple (app_count, applicant, data) for a given pool and index, if it exists.
     pub fn get_application_by_index(
         env: Env,
@@ -2835,3 +2975,4 @@ mod test_issue_1650_token_resolution;
 
 
 mod test_issue_1652_application_deadline;
+mod test_issue_pool_summary;
